@@ -1,0 +1,26 @@
+[
+ {
+  "t": "Ankomst: ny innkjørsel fra grusveien",
+  "src": "assets/renders/render_1.jpg"
+ },
+ {
+  "t": "Eiendommen sett ovenfra",
+  "src": "assets/renders/render_2.jpg"
+ },
+ {
+  "t": "Stue",
+  "src": "assets/renders/render_3.jpg"
+ },
+ {
+  "t": "Kjøkken og spisestue",
+  "src": "assets/renders/render_4.jpg"
+ },
+ {
+  "t": "Fasaden mot nordvest, ved siden av Voielia 1",
+  "src": "assets/renders/render_5.jpg"
+ },
+ {
+  "t": "Entré og trapp",
+  "src": "assets/renders/render_6.jpg"
+ }
+]

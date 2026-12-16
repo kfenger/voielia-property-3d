@@ -1,0 +1,17 @@
+{
+  "name": "voielia-property-3d",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Voielia – nytt hus: 3D viewer (three.js r187 WebGPURenderer + TSL)",
+  "scripts": {
+    "build": "esbuild src/app.js --bundle --format=esm --minify --target=es2022 --outfile=dist/app.js",
+    "optimize:site3d": "gltf-transform optimize assets/site3d/site3d.glb assets/site3d/site3d.glb --compress draco --texture-compress ktx2 --texture-size 2048",
+    "serve": "python3 -m http.server 8080"
+  },
+  "devDependencies": {
+    "@gltf-transform/cli": "^4.5.1",
+    "esbuild": "^0.28.2",
+    "three": "0.187.0"
+  }
+}
