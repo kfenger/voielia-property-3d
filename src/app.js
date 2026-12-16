@@ -14,7 +14,7 @@ import {
 	MeshStandardMaterial, MeshStandardNodeMaterial, NoColorSpace, Object3D, PCFShadowMap, PMREMGenerator,
 	PerspectiveCamera, Plane, PlaneGeometry, PointLight, Points, PointsMaterial, Quaternion, Raycaster,
 	RectAreaLight, RectAreaLightNode, RepeatWrapping, SRGBColorSpace, Scene, Shape, ShapeGeometry,
-	SphereGeometry, Sprite, SpriteMaterial, TextureLoader, TorusGeometry, TubeGeometry, Vector2, Vector3,
+	SphereGeometry, Sprite, SpriteMaterial, TorusGeometry, TubeGeometry, Vector2, Vector3,
 	WebGPURenderer
 } from 'three/webgpu';
 import { min, positionWorld, texture, vec3, vec4 } from 'three/tsl';
@@ -25,7 +25,7 @@ import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.j
 import { SkyMesh } from 'three/addons/objects/SkyMesh.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
-import { FORCE_WEBGL, GLTF, VEG, initLoaders, preloadData, vegCull } from './assets.js';
+import { FORCE_WEBGL, GLTF, VEG, initLoaders, preloadData, vegCull, AssetTextureLoader as TextureLoader } from './assets.js';
 import { groundNodes } from './render/materials.js';
 import { makeHdriBand } from './render/environment.js';
 import { makePipeline } from './render/pipeline.js';

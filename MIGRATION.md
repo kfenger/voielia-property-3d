@@ -57,27 +57,26 @@ The render loop itself was fine (single rAF, dt-clamped, adaptive pixel ratio); 
   with per-tile draw distance (near trees 260 m, far 650 m), low-poly far crowns.
 * Sky: GLSL `Sky` → TSL `SkyMesh`. RectAreaLights: `RectAreaLightNode.setLTC(RectAreaLightTexturesLib.init())`.
 
-## 3. Build / run
+## 3. How the site is served
 
-```
-npm install
-npm run build        # src/ -> dist/app.js
-npm run serve        # http://localhost:8080
-```
-GitHub Pages serves the committed `dist/`, so rebuild before pushing.
+GitHub Pages serves `main` directly: `index.html` loads the pre-built `dist/app.js`, so nothing has to
+be installed or run to publish. `src/` holds the readable source that `dist/app.js` is built from.
 
-## 4. Asset optimization (next steps)
+## 4. Asset optimization (done)
 
-* **site3d.glb** is already Draco. Weld + simplify the trim mesh in Blender or:
-  `npx gltf-transform weld site3d.glb out.glb` then `simplify --ratio 0.5 --error 0.0005`;
-  check the facade visually. Expect ~50 % fewer vertices on `b0_trim`/`b0_glass`/`b0_inner`.
-* **KTX2/Basis textures**: install KTX-Software (`toktx`), then `npm run optimize:site3d`
-  (`--texture-compress ktx2`). For the loose JPGs in `assets/surf` and `assets/tex`, use
-  `toktx --t2 --encode uastc --uastc_quality 2 --zcmp 19 --genmipmap` for normal maps and
-  `--encode etc1s --qlevel 160` for colour. GPU memory drops ~4–6× and uploads stop stalling.
-  Loaders are already wired (`assets/basis/`).
-* Keep textures ≤ 2048², power of two, `anisotropy` capped at 8 (done).
-* Draco for geometry, Meshopt (`EXT_meshopt_compression`) is a faster-decoding alternative.
+* **Textures → KTX2 (Basis Universal)**, 23 files, loaded by `AssetTextureLoader` in `src/assets.js`
+  and transcoded on the GPU to BC7 / ASTC / ETC2 depending on the device. Originals stay as fallback.
+  * colour maps: ETC1S (sRGB)
+  * ground normal maps (grass, gravel, asphalt): ETC1S normal-map mode, smaller than the JPGs
+  * masks, cut-out leaves, wood/tile normals, concrete normal: UASTC + Zstd
+  * stored Y-flipped to match three's `flipY` UV convention; mipmaps pre-generated
+  * GPU memory for these textures drops roughly 4–8× vs. decoded RGBA, and uploads no longer stall
+* **Geometry**: `site3d.glb` was already Draco; `car.glb` is now Draco (432 → 61 KB).
+* **Not simplified on purpose**: `b0_trim` (Voielia 1's window frames/trim, 236k triangles). Every
+  triangle is flat-shaded with its own normals, so automatic welding/simplification removed nothing
+  without visibly damaging the facade. It is one draw call and is culled with the rest, so the frame
+  cost is small; only GPU memory (~22 MB) remains. A cleaner low-poly trim would have to be remodelled
+  in Blender.
 
 ## 5. Notes / known limits
 
