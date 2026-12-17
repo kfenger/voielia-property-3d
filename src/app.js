@@ -6,7 +6,7 @@
 
 import * as THREE from 'three/webgpu';
 import {
-	ACESFilmicToneMapping, AmbientLight, BackSide, Box3, BoxGeometry, BufferAttribute, BufferGeometry,
+	ACESFilmicToneMapping, AmbientLight, ClippingGroup, BackSide, Box3, BoxGeometry, BufferAttribute, BufferGeometry,
 	CanvasTexture, CapsuleGeometry, CatmullRomCurve3, CircleGeometry, ClampToEdgeWrapping, Clock, Color,
 	ConeGeometry, CylinderGeometry, DirectionalLight, DoubleSide, Euler, ExtrudeGeometry,
 	Float32BufferAttribute, Fog, FrontSide, Group, HemisphereLight, IcosahedronGeometry, InstancedMesh,
@@ -17,7 +17,7 @@ import {
 	SphereGeometry, Sprite, SpriteMaterial, TorusGeometry, TubeGeometry, Vector2, Vector3,
 	WebGPURenderer
 } from 'three/webgpu';
-import { min, positionWorld, texture, vec3, vec4 } from 'three/tsl';
+import { lights, min, positionWorld, texture, vec3, vec4 } from 'three/tsl';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -29,7 +29,7 @@ import { FORCE_WEBGL, GLTF, VEG, initLoaders, preloadData, vegCull, AssetTexture
 import { groundNodes } from './render/materials.js';
 import { makeHdriBand } from './render/environment.js';
 import { makePipeline } from './render/pipeline.js';
-import { batchStatic } from './render/batching.js';
+import { batchStatic, restrictLights } from './render/batching.js';
 
 await preloadData();
 
@@ -5772,9 +5772,17 @@ sun.shadow.mapSize.set(MOBILE ? 1024 : 2048, MOBILE ? 1024 : 2048);
 sun.shadow.map?.dispose();
 sun.shadow.map = null;
 sun.shadow.radius = 3;
-var markShadows = () => {
-  sun.shadow.needsUpdate = !0
-};
+// v2: while the day slider or the dollhouse cut animates, the 2048x2048 sun shadow map was
+// re-rendered every frame. Now at most ~10x per second; the last change is always flushed.
+var shadowDirty = !1,
+  shadowT = 0,
+  markShadows = () => {
+    shadowDirty = !0
+  },
+  flushShadows = () => {
+    let now = performance.now();
+    shadowDirty && now - shadowT > 100 && (sun.shadow.needsUpdate = !0, shadowDirty = !1, shadowT = now)
+  };
 MAT.glass.envMapIntensity = 2.8;
 MAT.glass.opacity = .2;
 MAT.glass.roughness = .02;
@@ -5814,6 +5822,7 @@ var stars = (() => {
 skyEnv.scale.setScalar(450);
 clampSky(skyEnv);
 skyEnv.showSunDisc.value = 0; // the sun is the DirectionalLight; keep the disc out of the IBL
+skyEnv.cloudCoverage.value = 0; // no cloud fbm in the 6 PMREM cube faces
 skyScene.add(skyEnv);
 var envGround = new Mesh(new CircleGeometry(400, 32), new MeshBasicMaterial({
   color: 5921352
@@ -5830,8 +5839,12 @@ function rebuildSkyEnv() {
   for (let k of ["turbidity", "rayleigh", "mieCoefficient", "mieDirectionalG"]) skyEnv[k].value = su[k].value;
   skyEnv.sunPosition.value.copy(su.sunPosition.value);
   HDRI.update(su.sunPosition.value);
-  let old = skyEnvRT;
-  skyEnvRT = pmrem.fromScene(skyScene, 0, .1, 1e3), scene.environment = skyEnvRT.texture, old && old.dispose()
+  // v1 allocated a new PMREM target every ~280 ms while the day slider moved and swapped
+  // scene.environment. In WebGPURenderer a new environment texture invalidates every node
+  // material (full shader rebuild), which made the slider crawl. Re-render into the same target.
+  skyEnvRT = pmrem.fromScene(skyScene, 0, .1, 1e3, {
+    renderTarget: skyEnvRT
+  }), scene.environment !== skyEnvRT.texture && (scene.environment = skyEnvRT.texture)
 }
 
 function syncFloorMats() {
@@ -5897,7 +5910,7 @@ function stepPool(dt, nightF) {
 var USE_AO = !MOBILE,
   POST = makePipeline(renderer, scene, camera, {
     ao: USE_AO,
-    samples: MOBILE ? 0 : 4
+    samples: 0 // FXAA instead of 4x MSAA: v1's composer had no MSAA, and MSAA on the MRT pass with thousands of alpha-tested leaves cost far more than it gave
   }),
   composer = POST.pipeline,
   gtao = POST.aoControl,
@@ -6017,8 +6030,9 @@ setPR(pr);
 function adaptPerf(dt) {
   if (perfFrames++, perfTime += dt, perfTime < 2.5) return;
   let fps = perfFrames / perfTime;
-  if (perfFrames = 0, perfTime = 0, fps < 30 && gtao && gtao.enabled && pr <= 1) {
-    gtao.enabled = !1;
+  if (perfFrames = 0, perfTime = 0, fps < 45 && gtao && gtao.enabled) {
+    // v2: AO is the most expensive post effect, so it goes first (v1 only dropped it at pr <= 1)
+    gtao.enabled = !1, perfGood = -6;
     return
   }
   perfGood = fps > 57 ? perfGood + 1 : 0, fps < 26 && pr > PR_MIN ? (setPR(Math.max(PR_MIN, pr - .25)), perfGood = -6) : perfGood >= 6 && pr < PR_MAX && (setPR(Math.min(PR_MAX, pr + .25)), perfGood = 0)
@@ -6034,7 +6048,7 @@ function updateLighting(dt) {
   let d = T.target - T.cur;
   Math.abs(d) > 1e-4 && (T.cur += d * Math.min(1, dt * 5), Math.abs(T.target - T.cur) < .002 && (T.cur = T.target), applyTime(T.cur), T.envDirty = !0, markEnv()), tLabel.textContent = `${fmt(T.cur)} \xB7 ${phaseName(T.cur)}`;
   let now2 = performance.now();
-  T.envDirty && now2 - T.envT > 280 && (rebuildSkyEnv(), T.envT = now2, T.envDirty = Math.abs(T.target - T.cur) > 1e-4);
+  T.envDirty && now2 - T.envT > 400 && (rebuildSkyEnv(), T.envT = now2, T.envDirty = Math.abs(T.target - T.cur) > 1e-4);
   let L = mode === "doll" ? dhLevel : currentLevel(),
     focus = mode === "doll" ? orbit.target : camera.position;
   if (L !== lastLevel && (lastLevel = L, env.L = L, markEnv(), poolTimer = 0), poolTimer -= dt, poolTimer <= 0 && (choosePool(focus, L), poolTimer = .6), stepPool(dt, T.nightF), winTimer -= dt, winTimer <= 0) {
@@ -6046,7 +6060,7 @@ function updateLighting(dt) {
   let tgtExp = (mode === "walk" && !welcome && (() => {
     let r = roomAt(L, player.x, player.z);
     return !!r && !r.outdoor
-  })() ? 1.55 : 1.05) * (1 + .12 * EXPO.night);
+  })() ? 1.55 : 1.05) * (1 + .82 * EXPO.night); // v2: ACES needs ~1.8x the exposure of v1's AgX to match in the dark range
   EXPO.cur += (tgtExp - EXPO.cur) * Math.min(1, dt * 1.6), renderer.toneMappingExposure = EXPO.cur
 }
 var EXPO = {
@@ -6055,7 +6069,7 @@ var EXPO = {
 };
 
 function renderFrame() {
-  vegCull(camera), POST.render()
+  vegCull(camera), flushShadows(), POST.render()
 }
 mergeStatic();
 {
@@ -6063,6 +6077,9 @@ mergeStatic();
   let keep = new Set([...walkables, ...floorPick]),
     st = batchStatic(siteW, { tile: 80, skip: o => keep.has(o) });
   console.log(`site batching: ${st.before} meshes -> ${st.after}`);
+  // v2: the surroundings only get sun/moon, sky and ambient light, not the house's lamps
+  let lr = restrictLights(scene, siteW, lights);
+  console.log(`lamp lights excluded from ${lr.materials} site materials`);
 }
 var currentStyle = "scandi";
 
@@ -6964,20 +6981,18 @@ var clock = new Clock,
   fwd = new Vector3,
   right = new Vector3,
   hudT = 0;
-renderer.localClippingEnabled = !0;
 var clipPlane = new Plane(new Vector3(0, -1, 0), 100),
   CLIP = {
     cur: 100,
     target: 100
   };
 {
-  let mats = new Set;
-  for (let g of [...levelGroups, roofGroup]) g.traverse(o => {
-    o.material && [].concat(o.material).forEach(m => mats.add(m))
-  });
-  mats.forEach(m => {
-    m.clippingPlanes = [clipPlane], m.clipShadows = !0, m.needsUpdate = !0
-  })
+  // WebGPURenderer ignores material.clippingPlanes / renderer.localClippingEnabled: clipping is
+  // done per subtree with a ClippingGroup. The floors and roof move under one, so the dollhouse /
+  // section cut-away works again; the plane object is shared, so stepClip() still just moves it.
+  let CG = new ClippingGroup;
+  CG.clippingPlanes = [clipPlane], CG.clipShadows = !0, CG.name = "dollhouseClip", HM.add(CG);
+  for (let g of [...levelGroups, roofGroup]) CG.add(g)
 }
 var ease = k => k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2,
   FLY = {
@@ -7084,6 +7099,7 @@ addEventListener("resize", () => {
 });
 applyTime(T.cur);
 rebuildSkyEnv();
+POST.warmup(); // compile all post-processing variants while the loading card is still up
 {
   let f = document.getElementById("w-facts");
   for (let t of ["3 etasjer", "5 soverom", "2 bad + WC", `${Math.round(TOTAL_M2)} m\xB2`, "Hybel", "2 terrasser", "Garasje"]) {
@@ -7114,6 +7130,8 @@ window.__hus = {
   THREE,
   POST,
   VEG,
+  rebuildSkyEnv,
+  sun,
   FLOOR_MATS,
   composer,
   bloom,

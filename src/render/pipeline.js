@@ -24,7 +24,7 @@ export function makePipeline( renderer, scene, camera, { ao: useAO = true, sampl
 
 	// ---- single scene pass (MSAA inside the pass; the canvas itself is not antialiased)
 	const scenePass = pass( scene, camera, { samples } );
-	let aoTexNode = null;
+	let aoTexNode = null, gtaoPass = null;
 
 	if ( useAO ) {
 
@@ -36,12 +36,13 @@ export function makePipeline( renderer, scene, camera, { ao: useAO = true, sampl
 		const normal = sample( ( uv ) => unpackRGBToNormal( normalTex.sample( uv ) ) );
 
 		const gtao = ao( depth, normal, camera );
+		gtaoPass = gtao;
 		gtao.resolutionScale = 0.5; // half-res AO, then edge-aware denoise
 		gtao.radius.value = 0.45;
 		gtao.distanceExponent.value = 1.4;
 		gtao.thickness.value = 1;
 		gtao.scale.value = 1.1;
-		gtao.samples.value = 12;
+		gtao.samples.value = 8;
 
 		const den = denoise( gtao.getTextureNode(), depth, normal, camera );
 		den.radius.value = 6;
@@ -56,8 +57,6 @@ export function makePipeline( renderer, scene, camera, { ao: useAO = true, sampl
 	// ---- live controls (the app writes these from its time-of-day code)
 	const uAO = uniform( 0.9 ); // blend strength, as v1's gtao.blendIntensity
 	const uVig = uniform( 0.32 );
-	const state = { ao: useAO, bloom: false };
-
 	const finish = Fn( ( [ c ] ) => {
 
 		// v1's FINISH ShaderPass: vignette + film grain, in linear HDR before tone mapping
@@ -69,48 +68,41 @@ export function makePipeline( renderer, scene, camera, { ao: useAO = true, sampl
 
 	} );
 
-	let bloomNode = null;
-	const cache = new Map();
+	// ---- ONE fixed graph. v2.0 switched between four cached output graphs when bloom/AO turned on
+	// or off, but every graph switch re-runs the nodes' setup() and three's GTAONode recompiles its
+	// shader there: a visible hitch at every dusk / dawn crossing of the day slider. Now bloom and AO
+	// are always in the graph, blended in by uniforms, and their GPU passes are simply skipped
+	// (updateBefore not called) while switched off, so they still cost nothing in daylight.
+	const uAOOn = uniform( useAO ? 1 : 0 );
+	const uBloomOn = uniform( 0 );
+	const state = { ao: useAO, bloom: false };
 
-	function build( withAO, withBloom ) {
+	const gate = ( node, isOn ) => {
 
-		const key = `${ withAO }|${ withBloom }`;
-		if ( cache.has( key ) ) return cache.get( key );
+		if ( ! node || ! node.updateBefore ) return;
+		const run = node.updateBefore.bind( node );
+		node.updateBefore = ( frame ) => { if ( isOn() ) return run( frame ); };
 
-		let lit = sceneColor;
-		if ( withAO && aoTexNode ) lit = vec4( sceneColor.rgb.mul( mix( float( 1 ), aoTexNode.r, uAO ) ), sceneColor.a );
+	};
 
-		if ( withBloom ) {
+	let lit = sceneColor;
+	if ( aoTexNode ) {
 
-			bloomNode ??= bloom( lit, 0, 0.35, 1.6 );
-			lit = lit.add( bloomNode );
-
-		}
-
-		let out = finish( lit );
-
-		if ( samples === 0 ) {
-
-			// no MSAA (phones): tone-map first, then FXAA on display-referred colour
-			out = fxaa( renderOutput( out ) );
-
-		}
-
-		cache.set( key, out );
-		return out;
+		lit = vec4( sceneColor.rgb.mul( mix( float( 1 ), aoTexNode.r, uAO.mul( uAOOn ) ) ), sceneColor.a );
+		gate( gtaoPass, () => state.ao );
+		gate( aoTexNode, () => state.ao );
 
 	}
+
+	const bloomNode = bloom( lit, 0, 0.35, 1.6 );
+	gate( bloomNode, () => state.bloom );
+	lit = lit.add( bloomNode.mul( uBloomOn ) );
+
+	let out = finish( lit );
+	if ( samples === 0 ) out = fxaa( renderOutput( out ) ); // phones / high-DPI: tone-map, then FXAA
 
 	pipeline.outputColorTransform = samples !== 0;
-
-	function apply() {
-
-		pipeline.outputNode = build( state.ao, state.bloom );
-		pipeline.needsUpdate = true;
-
-	}
-
-	apply();
+	pipeline.outputNode = out;
 
 	let bloomStrength = 0;
 
@@ -119,22 +111,34 @@ export function makePipeline( renderer, scene, camera, { ao: useAO = true, sampl
 		set strength( v ) {
 
 			bloomStrength = v;
-			const want = v > 0.004;
-			if ( want !== state.bloom ) { state.bloom = want; apply(); }
-			if ( bloomNode ) bloomNode.strength.value = v;
+			state.bloom = v > 0.004;
+			uBloomOn.value = state.bloom ? 1 : 0;
+			bloomNode.strength.value = v;
 
 		}
 	};
 
 	const aoControl = useAO ? {
 		get enabled() { return state.ao; },
-		set enabled( v ) { if ( v !== state.ao ) { state.ao = v; apply(); } },
+		set enabled( v ) { state.ao = !! v; uAOOn.value = v ? 1 : 0; },
 		get blendIntensity() { return uAO.value; },
 		set blendIntensity( v ) { uAO.value = v; }
 	} : null;
 
+	/** Compile the graph (incl. the bloom passes, which only render while bloom is on) behind the
+	 *  loading screen, so turning the night lights on later never stalls a frame. */
+	function warmup() {
+
+		const keep = { ...state }, ks = bloomNode.strength.value;
+		state.bloom = true; state.ao = useAO; bloomNode.strength.value = 0.01;
+		pipeline.render();
+		Object.assign( state, keep ); bloomNode.strength.value = ks;
+
+	}
+
 	return {
 		pipeline,
+		warmup,
 		scenePass,
 		aoControl,
 		bloomControl,

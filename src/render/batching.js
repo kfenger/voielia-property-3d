@@ -85,3 +85,44 @@ export function batchStatic( root, { tile = 80, skip = () => false } = {} ) {
 	return { before, after };
 
 }
+
+/**
+ * Give everything under `root` (the surroundings: trees, neighbour houses, terrain) a fixed light
+ * set of only the global lights (sun/moon, sky, ambient). WebGPURenderer otherwise evaluates every
+ * lamp of the new house (point + LTC area lights) on every pixel of the whole neighbourhood, even
+ * in daylight at intensity 0; the profile showed that as ~half the frame. The assignment is static,
+ * so moving the day slider never recompiles. Materials also used by the house are left alone.
+ */
+export function restrictLights( scene, root, lightsFn, keepMaterial = () => false ) {
+
+	const global = [];
+	scene.traverse( ( o ) => { if ( o.isDirectionalLight || o.isHemisphereLight || o.isAmbientLight ) global.push( o ); } );
+
+	const outside = new Set();
+	scene.traverse( ( o ) => {
+
+		if ( ! o.material ) return;
+		for ( let p = o; p; p = p.parent ) if ( p === root ) return;
+		[].concat( o.material ).forEach( ( m ) => outside.add( m ) );
+
+	} );
+
+	const node = lightsFn( global );
+	let n = 0;
+	root.traverse( ( o ) => {
+
+		if ( ! o.material ) return;
+		for ( const m of [].concat( o.material ) ) {
+
+			if ( outside.has( m ) || keepMaterial( m ) || m.lightsNode === node || m.isMeshBasicMaterial || m.lights === false || ! ( m.isMeshStandardMaterial || m.isMeshPhysicalMaterial || m.isMeshLambertMaterial || m.isMeshPhongMaterial || m.isNodeMaterial ) ) continue;
+			m.lightsNode = node;
+			m.needsUpdate = true;
+			n ++;
+
+		}
+
+	} );
+
+	return { materials: n, globalLights: global.length };
+
+}

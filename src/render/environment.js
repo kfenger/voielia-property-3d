@@ -17,6 +17,7 @@ export async function makeHdriBand( envScene, url = 'assets/hdri/forest.exr' ) {
 
 	const tint = uniform( new Color( 1, 1, 1 ) );
 	const gain = uniform( 1 );
+	const fade = uniform( 1 ); // band opacity: 0 at night so v1's moonlit night dome lights the scene
 	let mesh = null;
 
 	try {
@@ -28,7 +29,7 @@ export async function makeHdriBand( envScene, url = 'assets/hdri/forest.exr' ) {
 		const dir = normalize( positionWorld.sub( cameraPosition ) );
 		const mat = new MeshBasicNodeMaterial( { side: BackSide, transparent: true, depthWrite: false, fog: false } );
 		// keep only a band from just below the horizon up to ~14 deg: trees, hills, buildings
-		const alpha = float( 1 ).sub( smoothstep( 0.06, 0.24, dir.y ) );
+		const alpha = float( 1 ).sub( smoothstep( 0.06, 0.24, dir.y ) ).mul( fade );
 		mat.colorNode = vec4( texture( hdr, equirectUV( dir ) ).rgb.mul( tint ).mul( gain ), alpha );
 		mesh = new Mesh( new SphereGeometry( 200, 64, 32 ), mat );
 		mesh.renderOrder = 2;
@@ -54,7 +55,8 @@ export async function makeHdriBand( envScene, url = 'assets/hdri/forest.exr' ) {
 			const day = s( - 6, 10, el );
 			const golden = ( 1 - s( 2, 18, el ) ) * day;
 			tint.value.copy( white ).lerp( warm, golden );
-			gain.value = 0.015 + 0.85 * day;
+			gain.value = 0.85;
+			fade.value = day;
 
 		}
 	};

@@ -84,3 +84,20 @@ be installed or run to publish. `src/` holds the readable source that `dist/app.
   The WebGL2 backend was visually verified identical to v1; WebGPU backend loads and renders
   without errors.
 * WebGPU: Chrome/Edge 113+, Safari 26+, Firefox 141+ (Windows). Others fall back to WebGL2 automatically.
+
+## 6. Fixes after first release (17 Dec)
+
+* **Dollhouse / section cut**: WebGPURenderer ignores `material.clippingPlanes`; floors and roof now
+  sit in a `ClippingGroup`, so the cut-away works again.
+* **Day slider**: each sky update allocated a new environment texture, which forced every material to
+  recompile (~90 shader compiles per hour of slider movement). The PMREM target is now reused;
+  measured 0 compiles across a full day sweep.
+* **Post-processing**: one fixed graph; bloom (dusk/night) and AO are switched by uniforms and their
+  passes skipped when off, instead of rebuilding the graph (which made GTAO recompile at every
+  dusk/dawn crossing). Everything compiles once behind the loading screen.
+* **Frame cost** (CPU reference renderer, same view): lamp lights (8 point + 4 area) were evaluated on
+  every pixel of the neighbourhood; the surroundings now only get sun/sky/ambient (−45 % frame cost).
+  4× MSAA on the MRT pass replaced by FXAA (v1's composer had no MSAA). Shadow map re-renders while
+  the sun moves are capped at 10/s. Result: 25 frames/min vs v1's 12 on the same test renderer.
+* **Night brightness**: ACES needs ~1.8× AgX's exposure in the dark range; night exposure raised so
+  night scenes look like v1. HDRI horizon band fades out at night (v1's moonlit dome lights the scene).
