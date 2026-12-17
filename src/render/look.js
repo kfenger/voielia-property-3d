@@ -457,7 +457,7 @@ export function auditMaterials( roots, report = [] ) {
 
 export class AutoExposure {
 
-	constructor( renderer, sceneColorNode, { anchor = 1.7, lRef = 0.04, strength = 0.95, minF = 0.6, maxF = 14 } = {} ) {
+	constructor( renderer, sceneColorNode, { anchor = 1.7, lRef = 0.04, strength = 1.3, minF = 0.6, maxF = 14 } = {} ) {
 
 		this.renderer = renderer;
 		this.rt = new RenderTarget( 64, 36, { type: HalfFloatType, depthBuffer: false } );

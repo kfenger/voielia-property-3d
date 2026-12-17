@@ -93,9 +93,39 @@ Press **L** (or open with `?tune=1`, e.g. on a phone) for the panel; values pers
 Debug views: `?view=clay` (18 % grey clay), `?view=gi` (clay, sun off: sky + GI only),
 `?view=ao` (AO buffer), `?view=nopost` (tone map only).
 
-## 4. Validation
+## 4. Validation (WebGPU backend, fixed views, same camera for v2 and v3)
 
-See the numbers in section 5 (filled from the measurement runs).
+Grey card (18 %), linear radiance, no tone mapping:
+
+| | v2 | v3 | clear-sky target |
+|---|---|---|---|
+| ground-facing sun : shade, 13:00 (sun 22°) | 3.4 | 3.34 | 3.6 |
+| sun-facing wall sun : shade, 13:00 | 4.0 | 5.0 | ~7–8 |
+| sun-facing wall sun : shade, 16:24 (sun 14°) | – | 6.4 | ~7–8 |
+| uniform hemisphere + ambient fill (daylight) | 0.27 | 0 | 0 |
+
+The remaining extra wall fill at midday is the sky model's circumsolar glow near the low sun.
+
+Image metrics (`measure.py`, sRGB 0–255; *local* = median 8 × 8 luma std):
+
+| view / region | v2 | v3 |
+|---|---|---|
+| exterior: sky clipped (top band) | 32 % | 0 % |
+| exterior: local contrast, frame | 3.7 | 14.6 |
+| living room: window view local contrast | 11.0 | 27.1 |
+| living room: room median / p5 | 120 / 21 (flat) | 68 / 19 |
+| TV room: room median / p5 | 138 / 56 (flat) | 92 / 30 |
+| ceiling falloff (p75–p25), living room | 9 | 20 |
+| clipped pixels, all interior views | 0 | 0 |
+
+v3 interiors are exposed lower than v2's evenly over-lit rooms (light now falls off from the
+windows), so their 8 × 8 surface contrast is lower than v2's (5.1 vs 8.3 in the living room);
+*Eksponering* +0.5 EV brings it to v2's brightness if wanted.
+
+Cost (measured on the CPU reference renderer, ~1000× slower than a GPU): GI proxy build 1.7 s CPU;
+one full probe pass ≈ 16 s CPU per 200 probes, i.e. roughly 0.1–0.2 s per pass on a desktop GPU.
+At load only the direct pass runs; bounces are spread over the following frames (64 probes/frame
+desktop, 16 phone).
 
 ## 5. Known limits
 
