@@ -1,82 +1,42 @@
-// WebGPU post-processing for the house viewer (three r187, TSL).
+// WebGPU post-processing for the house viewer, v3 (three r187, TSL).
 //
-// v1 used EffectComposer: RenderPass -> GTAOPass -> UnrealBloomPass -> ShaderPass(vignette/grain)
-// -> OutputPass. GTAOPass rendered the WHOLE scene a second time just to get normals, and the
-// bloom pass ran even in daylight when its strength was 0.
+// v2 multiplied a screen-space AO texture into the FINAL colour, so contact occlusion also darkened
+// direct sun, lamps and emissive windows. v3 follows the GTAO + builtinAOContext contract:
 //
-// Here the scene is rendered ONCE into an MRT target (colour + packed view-space normal + depth),
-// GTAO and its denoise read those textures, bloom is only part of the graph while it is visible,
-// and ACES Filmic tone mapping + sRGB output happen in the final node (outputColorTransform).
+//   depth/normal pre-pass (opaque) -> GTAO (half res) -> edge-aware denoise -> AO texture
+//   scene pass with contextNode = builtinAOContext(AO)   (AO scales INDIRECT light only, inside the
+//   lighting model; faded to 1 between 60 and 140 m so far depth never quantises into stripes)
+//   -> bloom (gated, dusk/night only) -> gentle vignette + shadow-weighted grain (scene-referred)
+//   -> ONE tone map: AgX via renderOutput -> FXAA
+//
+// Debug captures: ?view=ao (AO buffer), ?view=nopost (tone map only), ?view=clay|gi (set in look.js).
 
 import { RenderPipeline, UnsignedByteType } from 'three/webgpu';
 import {
-	pass, mrt, output, normalView, packNormalToRGB, unpackRGBToNormal, sample,
-	vec2, vec3, vec4, float, uniform, mix, smoothstep, screenUV, rand, fract, time, Fn, renderOutput
+	pass, mrt, normalView, packNormalToRGB, unpackRGBToNormal, sample, positionView, builtinAOContext,
+	convertToTexture, vec2, vec3, vec4, float, uniform, mix, smoothstep, screenUV, rand, fract, time, Fn,
+	renderOutput, luminance
 } from 'three/tsl';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { denoise } from 'three/addons/tsl/display/DenoiseNode.js';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 
-export function makePipeline( renderer, scene, camera, { ao: useAO = true, samples = 4 } = {} ) {
+export function makePipeline( renderer, scene, camera, { ao: useAO = true, view = '' } = {} ) {
 
 	const pipeline = new RenderPipeline( renderer );
-
-	// ---- single scene pass (MSAA inside the pass; the canvas itself is not antialiased)
-	const scenePass = pass( scene, camera, { samples } );
-	let aoTexNode = null, gtaoPass = null;
-
-	if ( useAO ) {
-
-		scenePass.setMRT( mrt( { output, normal: packNormalToRGB( normalView ) } ) );
-		scenePass.getTexture( 'normal' ).type = UnsignedByteType; // 4 bytes/px instead of 8
-
-		const depth = scenePass.getTextureNode( 'depth' );
-		const normalTex = scenePass.getTextureNode( 'normal' );
-		const normal = sample( ( uv ) => unpackRGBToNormal( normalTex.sample( uv ) ) );
-
-		const gtao = ao( depth, normal, camera );
-		gtaoPass = gtao;
-		gtao.resolutionScale = 0.5; // half-res AO, then edge-aware denoise
-		gtao.radius.value = 0.45;
-		gtao.distanceExponent.value = 1.4;
-		gtao.thickness.value = 1;
-		gtao.scale.value = 1.1;
-		gtao.samples.value = 8;
-
-		const den = denoise( gtao.getTextureNode(), depth, normal, camera );
-		den.radius.value = 6;
-		den.lumaPhi.value = 10;
-		den.depthPhi.value = 2;
-		aoTexNode = den;
-
-	}
-
-	const sceneColor = scenePass.getTextureNode( 'output' );
-
-	// ---- live controls (the app writes these from its time-of-day code)
-	const uAO = uniform( 0.9 ); // blend strength, as v1's gtao.blendIntensity
-	const uVig = uniform( 0.32 );
-	const finish = Fn( ( [ c ] ) => {
-
-		// v1's FINISH ShaderPass: vignette + film grain, in linear HDR before tone mapping
-		const d = screenUV.sub( 0.5 );
-		const v = float( 1 ).sub( uVig.mul( smoothstep( 0.25, 0.85, d.mul( vec2( 1.15, 1.0 ) ).length() ) ) );
-		const n = rand( screenUV.mul( 1000.0 ).add( fract( time ) ) );
-		const rgb = c.rgb.mul( v ).add( n.sub( 0.5 ).mul( 0.012 ).mul( c.rgb.add( 0.05 ) ) );
-		return vec4( rgb, 1.0 );
-
-	} );
-
-	// ---- ONE fixed graph. v2.0 switched between four cached output graphs when bloom/AO turned on
-	// or off, but every graph switch re-runs the nodes' setup() and three's GTAONode recompiles its
-	// shader there: a visible hitch at every dusk / dawn crossing of the day slider. Now bloom and AO
-	// are always in the graph, blended in by uniforms, and their GPU passes are simply skipped
-	// (updateBefore not called) while switched off, so they still cost nothing in daylight.
-	const uAOOn = uniform( useAO ? 1 : 0 );
-	const uBloomOn = uniform( 0 );
 	const state = { ao: useAO, bloom: false };
 
+	const U = {
+		ao: uniform( 1 ), // perceptual AO intensity: AO^intensity (0 = off, 1 = physical, 2 = strong)
+		aoOn: uniform( useAO ? 1 : 0 ),
+		aoNear: uniform( 60 ),
+		aoFar: uniform( 140 ),
+		vignette: uniform( 0.16 ),
+		grain: uniform( 0.008 )
+	};
+
+	// Skip a node's GPU pass while its feature is off (keeps ONE compiled graph, no rebuilds).
 	const gate = ( node, isOn ) => {
 
 		if ( ! node || ! node.updateBefore ) return;
@@ -85,27 +45,73 @@ export function makePipeline( renderer, scene, camera, { ao: useAO = true, sampl
 
 	};
 
-	let lit = sceneColor;
-	if ( aoTexNode ) {
+	const scenePass = pass( scene, camera );
+	let aoTex = null;
 
-		lit = vec4( sceneColor.rgb.mul( mix( float( 1 ), aoTexNode.r, uAO.mul( uAOOn ) ) ), sceneColor.a );
-		gate( gtaoPass, () => state.ao );
-		gate( aoTexNode, () => state.ao );
+	if ( useAO ) {
+
+		// opaque depth + packed view normal pre-pass (sky/glass/water are transparent or unlit)
+		const prePass = pass( scene, camera );
+		prePass.transparent = false;
+		prePass.setMRT( mrt( { output: packNormalToRGB( normalView ) } ) );
+		prePass.getTexture( 'output' ).type = UnsignedByteType;
+
+		const depth = prePass.getTextureNode( 'depth' );
+		const nTex = prePass.getTextureNode( 'output' );
+		const normal = sample( ( uv ) => unpackRGBToNormal( nTex.sample( uv ) ) );
+
+		const gtao = ao( depth, normal, camera );
+		gtao.resolutionScale = 0.5;
+		gtao.radius.value = 0.9; //    metres: door frames, skirting, furniture-to-floor, wall corners
+		gtao.thickness.value = 0.6; // metres: rejects halos behind posts and railings
+		gtao.distanceExponent.value = 1.2;
+		gtao.scale.value = 1;
+		gtao.samples.value = 12;
+
+		const den = denoise( gtao.getTextureNode(), depth, normal, camera );
+		den.radius.value = 6;
+		den.lumaPhi.value = 10;
+		den.depthPhi.value = 2;
+
+		aoTex = convertToTexture( den );
+		gate( prePass, () => state.ao );
+		gate( gtao, () => state.ao );
+		gate( aoTex, () => state.ao );
+
+		const far = smoothstep( U.aoNear, U.aoFar, positionView.z.negate() );
+		const aoV = mix( aoTex.sample( screenUV ).r, float( 1 ), far ).clamp( 0, 1 ).pow( U.ao );
+		scenePass.contextNode = builtinAOContext( mix( float( 1 ), aoV, U.aoOn ) );
 
 	}
 
-	const bloomNode = bloom( lit, 0, 0.35, 1.6 );
+	const sceneColor = scenePass.getTextureNode( 'output' );
+
+	const finish = Fn( ( [ c ] ) => {
+
+		// subtle lens/sensor traits, scene-referred: elliptical cos^4-like falloff, grain mostly in shadows
+		const d = screenUV.sub( 0.5 );
+		const v = float( 1 ).sub( U.vignette.mul( smoothstep( 0.3, 0.9, d.mul( vec2( 1.15, 1.0 ) ).length() ) ) );
+		const n = rand( screenUV.mul( 1000.0 ).add( fract( time ) ) ).sub( 0.5 );
+		const shadowW = float( 1 ).sub( smoothstep( 0.02, 0.4, luminance( c.rgb ) ) ).mul( 0.7 ).add( 0.3 );
+		const rgb = c.rgb.mul( v ).add( n.mul( U.grain ).mul( shadowW ).mul( c.rgb.add( 0.03 ) ) );
+		return vec4( rgb, 1.0 );
+
+	} );
+
+	const uBloomOn = uniform( 0 );
+	const bloomNode = bloom( sceneColor, 0, 0.35, 1.6 );
 	gate( bloomNode, () => state.bloom );
-	lit = lit.add( bloomNode.mul( uBloomOn ) );
+	const lit = sceneColor.add( bloomNode.mul( uBloomOn ) );
 
-	let out = finish( lit );
-	if ( samples === 0 ) out = fxaa( renderOutput( out ) ); // phones / high-DPI: tone-map, then FXAA
+	let out;
+	if ( view === 'ao' && aoTex ) out = vec4( vec3( aoTex.sample( screenUV ).r ), 1 );
+	else if ( view === 'nopost' ) out = fxaa( renderOutput( sceneColor ) );
+	else out = fxaa( renderOutput( finish( lit ) ) ); // the ONLY tone map (renderer.toneMapping = AgX)
 
-	pipeline.outputColorTransform = samples !== 0;
+	pipeline.outputColorTransform = false;
 	pipeline.outputNode = out;
 
 	let bloomStrength = 0;
-
 	const bloomControl = {
 		get strength() { return bloomStrength; },
 		set strength( v ) {
@@ -120,17 +126,16 @@ export function makePipeline( renderer, scene, camera, { ao: useAO = true, sampl
 
 	const aoControl = useAO ? {
 		get enabled() { return state.ao; },
-		set enabled( v ) { state.ao = !! v; uAOOn.value = v ? 1 : 0; },
-		get blendIntensity() { return uAO.value; },
-		set blendIntensity( v ) { uAO.value = v; }
+		set enabled( v ) { state.ao = !! v; U.aoOn.value = v ? 1 : 0; },
+		get blendIntensity() { return U.ao.value; },
+		set blendIntensity( v ) { U.ao.value = v; }
 	} : null;
 
-	/** Compile the graph (incl. the bloom passes, which only render while bloom is on) behind the
-	 *  loading screen, so turning the night lights on later never stalls a frame. */
+	/** Compile every variant (bloom passes only render while bloom is on) behind the loading card. */
 	function warmup() {
 
 		const keep = { ...state }, ks = bloomNode.strength.value;
-		state.bloom = true; state.ao = useAO; bloomNode.strength.value = 0.01;
+		state.bloom = true; bloomNode.strength.value = 0.01;
 		pipeline.render();
 		Object.assign( state, keep ); bloomNode.strength.value = ks;
 
@@ -140,9 +145,10 @@ export function makePipeline( renderer, scene, camera, { ao: useAO = true, sampl
 		pipeline,
 		warmup,
 		scenePass,
+		sceneColor,
 		aoControl,
 		bloomControl,
-		uniforms: { ao: uAO, vignette: uVig },
+		uniforms: U,
 		render: () => pipeline.render()
 	};
 

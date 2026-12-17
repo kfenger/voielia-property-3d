@@ -1,5 +1,7 @@
 # v2: WebGPURenderer + TSL migration
 
+> v3 (branch `v3`) adds the physically calibrated lighting/GI/shadow/AO/exposure rig: see `V3-LOOK.md`.
+
 `v1` branch = the original single-file viewer (WebGLRenderer, EffectComposer, 16 MB `index.html`).
 `v2-webgpu` branch = this version (three **r187**, `three/webgpu` + TSL), served on GitHub Pages.
 

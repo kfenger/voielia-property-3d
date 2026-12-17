@@ -11,6 +11,7 @@
   "devDependencies": {
     "@gltf-transform/cli": "^4.5.1",
     "esbuild": "^0.28.2",
-    "three": "0.187.0"
+    "three": "0.187.0",
+    "meshoptimizer": "1.2.0"
   }
 }

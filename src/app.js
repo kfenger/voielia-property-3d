@@ -6,7 +6,7 @@
 
 import * as THREE from 'three/webgpu';
 import {
-	ACESFilmicToneMapping, AmbientLight, ClippingGroup, BackSide, Box3, BoxGeometry, BufferAttribute, BufferGeometry,
+	ACESFilmicToneMapping, AgXToneMapping, AmbientLight, ClippingGroup, BackSide, Box3, BoxGeometry, BufferAttribute, BufferGeometry,
 	CanvasTexture, CapsuleGeometry, CatmullRomCurve3, CircleGeometry, ClampToEdgeWrapping, Clock, Color,
 	ConeGeometry, CylinderGeometry, DirectionalLight, DoubleSide, Euler, ExtrudeGeometry,
 	Float32BufferAttribute, Fog, FrontSide, Group, HemisphereLight, IcosahedronGeometry, InstancedMesh,
@@ -17,7 +17,7 @@ import {
 	SphereGeometry, Sprite, SpriteMaterial, TorusGeometry, TubeGeometry, Vector2, Vector3,
 	WebGPURenderer
 } from 'three/webgpu';
-import { lights, min, positionWorld, texture, vec3, vec4 } from 'three/tsl';
+import { lights, min, positionWorld, texture, uniform, vec3, vec4 } from 'three/tsl';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -30,6 +30,7 @@ import { groundNodes } from './render/materials.js';
 import { makeHdriBand } from './render/environment.js';
 import { makePipeline } from './render/pipeline.js';
 import { batchStatic, restrictLights } from './render/batching.js';
+import { LOOK as TUNE, VIEW as DEBUG_VIEW, tuneSunDir, skyTarget, EnvCalibrator, ProbeGI, buildGIProxy, LightProbeGrid as LPG, SunShadows, AutoExposure, auditMaterials, tuningPanel } from './render/look.js';
 
 await preloadData();
 
@@ -44,9 +45,11 @@ var CAR_SLOTS = [],
 var EXT_T = .3,
   INT_T = .1,
   renderer = new WebGPURenderer({
-    antialias: !1, // MSAA is done inside the post-processing scene pass instead
+    antialias: !1, // AA is FXAA after the single tone map
     forceWebGL: FORCE_WEBGL,
-    powerPreference: "high-performance"
+    powerPreference: "high-performance",
+    // v3: reversed float depth keeps far depth precise (no AO / shadow banding toward the horizon)
+    reversedDepthBuffer: !FORCE_WEBGL && !!navigator.gpu && new URLSearchParams(location.search).has("rdz")
   });
 await renderer.init();
 initLoaders(renderer);
@@ -55,8 +58,10 @@ renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = !0;
 renderer.shadowMap.type = PCFShadowMap; // PCFSoft is gone in WebGPURenderer; sun.shadow.radius still softens PCF
-renderer.toneMapping = ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
+// v3: AgX keeps hue and detail into bright highlights (sunlit white walls, windows seen from inside);
+// exposure is metered every frame by AutoExposure (centre-weighted median, anchor 1.7).
+renderer.toneMapping = AgXToneMapping;
+renderer.toneMappingExposure = 1.3;
 document.body.prepend(renderer.domElement);
 var MOBILE = matchMedia("(pointer: coarse)").matches || "ontouchstart" in window && innerWidth < 1100;
 MOBILE && document.body.classList.add("touch");
@@ -5774,15 +5779,11 @@ sun.shadow.map = null;
 sun.shadow.radius = 3;
 // v2: while the day slider or the dollhouse cut animates, the 2048x2048 sun shadow map was
 // re-rendered every frame. Now at most ~10x per second; the last change is always flushed.
-var shadowDirty = !1,
-  shadowT = 0,
-  markShadows = () => {
-    shadowDirty = !0
+// v3: sun shadows are cascaded (SunShadows in look.js); this just flags a sun / cut-plane change
+var markShadows = () => {
+    SHADOWS && SHADOWS.markDirty()
   },
-  flushShadows = () => {
-    let now = performance.now();
-    shadowDirty && now - shadowT > (MOBILE ? 250 : 100) && (sun.shadow.needsUpdate = !0, shadowDirty = !1, shadowT = now)
-  };
+  flushShadows = () => {};
 MAT.glass.envMapIntensity = 2.8;
 MAT.glass.opacity = .2;
 MAT.glass.roughness = .02;
@@ -5844,7 +5845,9 @@ function rebuildSkyEnv() {
   // material (full shader rebuild), which made the slider crawl. Re-render into the same target.
   skyEnvRT = pmrem.fromScene(skyScene, 0, .1, 1e3, {
     renderTarget: skyEnvRT
-  }), scene.environment !== skyEnvRT.texture && (scene.environment = skyEnvRT.texture)
+  }), scene.environment !== skyEnvRT.texture && (scene.environment = skyEnvRT.texture);
+  // v3: measure the new environment's up-facing irradiance and rescale it to the physical target
+  ENVCAL.measure(skyEnvRT.texture).then(() => skyCalib())
 }
 
 function syncFloorMats() {
@@ -5910,11 +5913,61 @@ function stepPool(dt, nightF) {
 var USE_AO = !MOBILE,
   POST = makePipeline(renderer, scene, camera, {
     ao: USE_AO,
-    samples: 0 // FXAA instead of 4x MSAA: v1's composer had no MSAA, and MSAA on the MRT pass with thousands of alpha-tested leaves cost far more than it gave
+    view: DEBUG_VIEW
   }),
   composer = POST.pipeline,
   gtao = POST.aoControl,
-  bloom = POST.bloomControl;
+  bloom = POST.bloomControl,
+  // v3 look rig: cascaded shadows (desktop 3 x 2048 to 200 m, phone 2 x 1024 to 90 m), metered exposure,
+  // measured sky fill
+  SHADOWS = new SunShadows(sun, camera, renderer, MOBILE ? {
+    cascades: 2,
+    size: 1024,
+    maxFar: 90,
+    minInterval: 150,
+    radius: 1.5
+  } : {
+    cascades: 3,
+    size: 2048,
+    maxFar: 200,
+    minInterval: 33,
+    radius: 2
+  }),
+  EXPOSURE = new AutoExposure(renderer, POST.sceneColor, {
+    anchor: 1.7
+  }),
+  ENVCAL = new EnvCalibrator(renderer),
+  GI = null,
+  SKYCAL = {
+    S: 4.4,
+    el: 20,
+    target: .6,
+    k: .3
+  };
+POST.uniforms.ao.value = TUNE.aoIntensity;
+// v3 PBR: glass has ~no diffuse albedo; v2's white 20%-opaque panes added a milky veil and a 2.8x
+// environment boost on top of Fresnel. Near-black albedo, 1x IBL, 18% coverage.
+MAT.glass.color.setRGB(.03, .03, .03), MAT.glass.envMapIntensity = 1, MAT.glass.opacity = .18;
+var SKY_K = uniform(.3);
+sky.material.colorNode = sky.material.colorNode.mul(SKY_K); // visible sky scaled by the same measured factor as the IBL
+
+/** Sky fill = sun irradiance x clear-sky diffuse/direct ratio, measured env scaled to it; the env's
+ *  ground disc and horizon tree band are set from the same irradiance budget (albedo x E / pi). */
+function skyCalib(el = SKYCAL.el, S = SKYCAL.S) {
+  SKYCAL.el = el, SKYCAL.S = S;
+  let tgt = skyTarget(el, S, 4.4) * TUNE.skyFill,
+    per = ENVCAL.perUnit;
+  SKYCAL.target = tgt;
+  if (per) SKYCAL.k = Math.min(6, Math.max(.01, tgt / per));
+  scene.environmentIntensity = SKYCAL.k, SKY_K && (SKY_K.value = SKYCAL.k); // one sky: what you see = what lights the scene
+  let k = SKYCAL.k,
+    sinE = Math.max(0, Math.sin(el * Math.PI / 180)),
+    eGround = S * sinE * .85 + tgt, // direct (partly shadowed by trees/houses) + sky on the ground
+    gR = eGround / Math.PI / k;
+  envGround.material.color.setRGB(.10 * gR, .115 * gR, .085 * gR); // grass / gravel / asphalt mix, albedo ~0.11
+  let eTrees = .5 * S * Math.cos(el * Math.PI / 180) * .4 + .6 * tgt; // forest edge: mostly self-shaded
+  HDRI.gain.value = Math.min(4, .12 * eTrees / Math.PI / k / HDRI.bandMean); // foliage albedo 0.12
+}
 RectAreaLightNode.setLTC(RectAreaLightTexturesLib.init());
 var ZONE = {
     "1:Kj\xF8kken / spisestue": "1:open",
@@ -5924,7 +5977,10 @@ var ZONE = {
     "2:TV-stue": "2:open"
   },
   zoneOf = r => r ? ZONE[`${r.L}:${r.name}`] || `${r.L}:${r.name}` : null,
-  WIN_N = MOBILE ? 2 : 4,
+  // v3: on WebGPU the baked probe grid replaces the 'sky through the window' area-light fakes;
+  // the WebGL2 fallback cannot bake (48-view capture batches), so it keeps v2's window fill
+  USE_GI = renderer.backend.isWebGPUBackend === !0,
+  WIN_N = USE_GI ? 0 : MOBILE ? 2 : 4,
   winPool = Array.from({
     length: WIN_N
   }, () => {
@@ -5983,7 +6039,7 @@ var T = {
 function applyTime(t) {
   let SP = solar(t),
     el = SP.el;
-  sunDirNow.copy(SP.dir);
+  sunDirNow.copy(SP.dir), tuneSunDir(sunDirNow), el = Math.asin(Math.max(-1, Math.min(1, sunDirNow.y))) * 180 / Math.PI;
   let dayF = smooth(-8, 6, el),
     golden = smooth(13, 2, el) * smooth(-6, 1, el),
     deep = smooth(7, -1, el) * smooth(-6, 0, el),
@@ -5993,7 +6049,7 @@ function applyTime(t) {
   let sunI = 4.4 * smooth(-1.5, 4, el) * (.85 + .15 * smooth(6, 25, el)) * (1 - .38 * golden),
     moonI = .4 * smooth(-4, -12, el),
     useSun = sunI >= moonI;
-  sun.position.copy(houseC).addScaledVector(useSun ? sunDirNow : moonDir, 70), sun.intensity = useSun ? sunI : moonI, sun.color.copy(useSun ? col3([16773855, 16747054, 16734750], [1 - golden, golden - deep * .75, deep * .75]) : new Color(10466272)), sun.shadow.radius = 2.5 + 3 * golden, su.sunPosition.value.copy(sunDirNow), su.turbidity.value = 4 + 6 * golden, su.rayleigh.value = 1.3 + 1.7 * golden, su.mieCoefficient.value = .004 + .008 * golden, hemi.color.copy(col3([14543093, 15910560, 1845058], [dayF * (1 - golden), dayF * golden, 1 - dayF])), hemi.groundColor.copy(col3([12761256, 13802090, 1382172], [dayF * (1 - golden), dayF * golden, 1 - dayF])), hemi.intensity = .05 + .17 * dayF, amb.intensity = .015 + .03 * dayF, scene.environmentIntensity = .04 + .26 * dayF, SKYFILL.I = 2.2 * dayF * (1 - .35 * golden), SKYFILL.color.copy(col3([14674423, 16763034, 3162218], [dayF * (1 - golden), dayF * golden, 1 - dayF])), scene.fog.color.copy(col3([13621728, 14857358, 659229], [dayF * (1 - golden), dayF * golden, 1 - dayF])), nightDome.material.opacity = darkF * .93, stars.material.opacity = smooth(-6, -14, el), envGround.material.color.copy(col3([10722704, 12026458, 395276], [dayF * (1 - golden), dayF * golden, 1 - dayF])), EXPO.night = nightF, MAT.bulb.emissiveIntensity = .8 + 1.6 * nightF, MAT.opal.emissiveIntensity = .35 + 1.1 * nightF, MAT.domeWhite.emissive.setHex(16767400), MAT.domeWhite.emissiveIntensity = .12 + .35 * nightF, SLOT.shade.emissiveIntensity = SHADE_BASE.ei * (.6 + 1.6 * nightF), bloom.strength = .16 * nightF, bldMat.win.emissiveIntensity = 1.4 * smooth(.2, .9, nightF), markShadows()
+  sun.position.copy(houseC).addScaledVector(useSun ? sunDirNow : moonDir, 70), sun.intensity = useSun ? sunI : moonI, sun.color.copy(useSun ? col3([16773855, 16747054, 16734750], [1 - golden, golden - deep * .75, deep * .75]) : new Color(10466272)), sun.shadow.radius = 2.5 + 3 * golden, su.sunPosition.value.copy(sunDirNow), su.turbidity.value = 4 + 6 * golden, su.rayleigh.value = 1.3 + 1.7 * golden, su.mieCoefficient.value = .004 + .008 * golden, hemi.color.copy(col3([14543093, 15910560, 1845058], [dayF * (1 - golden), dayF * golden, 1 - dayF])), hemi.groundColor.copy(col3([12761256, 13802090, 1382172], [dayF * (1 - golden), dayF * golden, 1 - dayF])), hemi.intensity = .05 * (1 - dayF), amb.intensity = .015 * (1 - dayF), skyCalib(el, useSun ? sunI : 0),  SKYFILL.I = 2.2 * dayF * (1 - .35 * golden), SKYFILL.color.copy(col3([14674423, 16763034, 3162218], [dayF * (1 - golden), dayF * golden, 1 - dayF])), scene.fog.color.copy(col3([13621728, 14857358, 659229], [dayF * (1 - golden), dayF * golden, 1 - dayF])), nightDome.material.opacity = darkF * .93, stars.material.opacity = smooth(-6, -14, el), EXPO.night = nightF, MAT.bulb.emissiveIntensity = .8 + 1.6 * nightF, MAT.opal.emissiveIntensity = .35 + 1.1 * nightF, MAT.domeWhite.emissive.setHex(16767400), MAT.domeWhite.emissiveIntensity = .12 + .35 * nightF, SLOT.shade.emissiveIntensity = SHADE_BASE.ei * (.6 + 1.6 * nightF), bloom.strength = .16 * nightF, bldMat.win.emissiveIntensity = 1.4 * smooth(.2, .9, nightF), markShadows()
 }
 
 function phaseName(t) {
@@ -6046,7 +6102,7 @@ function updateLighting(dt) {
   }
   T.playing && (T.target = Math.min(23, T.target + dt * .6), tSlider.value = T.target, T.target >= 23 && (T.playing = !1, tPlay.textContent = "\u25B6"));
   let d = T.target - T.cur;
-  Math.abs(d) > 1e-4 && (T.cur += d * Math.min(1, dt * 5), Math.abs(T.target - T.cur) < .002 && (T.cur = T.target), applyTime(T.cur), T.envDirty = !0, markEnv()), tLabel.textContent = `${fmt(T.cur)} \xB7 ${phaseName(T.cur)}`;
+  Math.abs(d) > 1e-4 && (T.cur += d * Math.min(1, dt * 5), Math.abs(T.target - T.cur) < .002 && (T.cur = T.target), applyTime(T.cur), T.envDirty = !0, markEnv(), GI && GI.request()), tLabel.textContent = `${fmt(T.cur)} \xB7 ${phaseName(T.cur)}`;
   let now2 = performance.now();
   T.envDirty && now2 - T.envT > (MOBILE ? 900 : 400) && (rebuildSkyEnv(), T.envT = now2, T.envDirty = Math.abs(T.target - T.cur) > 1e-4);
   let L = mode === "doll" ? dhLevel : currentLevel(),
@@ -6057,11 +6113,11 @@ function updateLighting(dt) {
     chooseWindows(camera.position, L, r && !r.outdoor ? zoneOf(r) : null)
   }
   stepWindows(dt);
-  let tgtExp = (mode === "walk" && !welcome && (() => {
-    let r = roomAt(L, player.x, player.z);
-    return !!r && !r.outdoor
-  })() ? 1.55 : 1.05) * (1 + .82 * EXPO.night); // v2: ACES needs ~1.8x the exposure of v1's AgX to match in the dark range
-  EXPO.cur += (tgtExp - EXPO.cur) * Math.min(1, dt * 1.6), renderer.toneMappingExposure = EXPO.cur
+  // v3: metered exposure (64x36 log-average, centre-weighted), eyes adapt slowly to dark, fast to bright
+  EXPOSURE.step(dt, {
+    ev: TUNE.exposureEV,
+    extraMax: 1 - .7 * T.nightF // nights stay dark: adaptation capped at ~4x instead of 14x
+  }), DEBUG_VIEW === "gi" && (sun.intensity = 0)
 }
 var EXPO = {
   cur: 1.05,
@@ -6069,7 +6125,7 @@ var EXPO = {
 };
 
 function renderFrame() {
-  vegCull(camera), flushShadows(), POST.render()
+  vegCull(camera), GI && GI.step(), POST.render()
 }
 mergeStatic();
 {
@@ -7099,6 +7155,62 @@ addEventListener("resize", () => {
 });
 applyTime(T.cur);
 rebuildSkyEnv();
+{
+  // ---- v3 look setup, behind the loading card
+  // 1. PBR range audit (dielectric albedo 0.025..0.85, no half-metals) before anything is baked
+  let rep = auditMaterials([...levelGroups, roofGroup, siteGroup, siteW]);
+  window.__pbrAudit = rep, console.log(`PBR audit: ${rep.length} materials brought into physical range`);
+  // 2. sky fill: measure, set ground/band from k, rebuild once more, measure again
+  await ENVCAL.measure(skyEnvRT.texture), skyCalib(), rebuildSkyEnv(), await ENVCAL.measure(skyEnvRT.texture), skyCalib();
+  // 3. probe-grid GI over the house (WebGPU): baked from a merged, simplified GI proxy of the house
+  //    (1 draw per cube face instead of ~490). 1.25 m cells desktop, 2 m phones; direct pass now,
+  //    bounce pass progressively over the next frames.
+  if (USE_GI) {
+    let box = new Box3;
+    [...levelGroups, roofGroup].forEach(g => box.expandByObject(g)), box.min.add(new Vector3(-1.2, -.6, -1.2)), box.max.add(new Vector3(1.2, .6, 1.2));
+    let texMean = await fetch("assets/texmean.json").then(r => r.json()).catch(() => ({})),
+      center = box.getCenter(new Vector3),
+      t0 = performance.now(),
+      PX = await buildGIProxy([...levelGroups, roofGroup, siteGroup], {
+        groundAt: (x, z) => groundAt(x, z, 50),
+        center,
+        texMean,
+        targetTris: MOBILE ? 30000 : 60000
+      });
+    console.log(`GI proxy: ${PX.tris.before} -> ${PX.tris.after} triangles in ${Math.round(performance.now() - t0)} ms`);
+    let _d = new Vector3;
+    GI = new ProbeGI(renderer, scene, PX.scene, box, {
+      spacing: +new URLSearchParams(location.search).get("gis") || (MOBILE ? 2 : 1.25),
+      passes: MOBILE ? 2 : 3, // direct + 1 bounce (phone) / 2 bounces (desktop)
+      perFrame: MOBILE ? 16 : 64,
+      sync: () => {
+        // one sun: the proxy's light copies the live sun (or moon) direction, colour and intensity
+        _d.copy(sun.position).sub(sun.target.position).normalize(), PX.sun.position.copy(center).addScaledVector(_d, 60), PX.sun.target.position.copy(center), PX.sun.target.updateMatrixWorld(), PX.sun.color.copy(sun.color), PX.sun.intensity = DEBUG_VIEW === "gi" ? 0 : sun.intensity;
+        let S = PX.scene;
+        S.environment = scene.environment, S.environmentIntensity = scene.environmentIntensity, PX.setSky(scene.environment, scene.environmentIntensity)
+      }
+    });
+    GI.intensity = TUNE.gi;
+    let t1 = performance.now();
+    GI.bakeDirect(), console.log(`probe GI: ${GI.total} probes, direct pass in ${Math.round(performance.now() - t1)} ms`)
+  }
+  // 4. debug captures
+  if (DEBUG_VIEW === "clay" || DEBUG_VIEW === "gi") {
+    let clay = new MeshStandardNodeMaterial({
+      roughness: .9,
+      metalness: 0
+    });
+    clay.color.setRGB(.18, .18, .18), scene.overrideMaterial = clay
+  }
+  // 5. tuning panel (?tune=1 or press L)
+  let _applyStyle = applyStyle;
+  applyStyle = function(k) {
+    _applyStyle(k), auditMaterials([...levelGroups, roofGroup, siteGroup]), GI && GI.request()
+  };
+  tuningPanel(k => {
+    (k === "aoIntensity" || k === "all") && (POST.uniforms.ao.value = TUNE.aoIntensity), (k === "gi" || k === "all") && GI && (GI.intensity = TUNE.gi), (k === "skyFill" || k === "all") && skyCalib(), (k === "sunAzimuth" || k === "sunElevation" || k === "all") && (applyTime(T.cur), T.envDirty = !0, GI && GI.request())
+  });
+}
 POST.warmup(); // compile all post-processing variants while the loading card is still up
 {
   let f = document.getElementById("w-facts");
@@ -7111,6 +7223,16 @@ startEl.classList.add("ready");
 document.getElementById("w-start").disabled = !1;
 document.getElementById("tourbtn2").disabled = !1;
 window.__hus = {
+  TUNE,
+  GI,
+  SHADOWS,
+  EXPOSURE,
+  ENVCAL,
+  SKYCAL,
+  skyCalib,
+  clipPlane,
+  PX: () => GI && GI.bakeScene,
+  LPG,
   beginTour,
   CLIP,
   FLY,
@@ -7132,6 +7254,12 @@ window.__hus = {
   VEG,
   rebuildSkyEnv,
   sun,
+  levelGroups,
+  roofGroup,
+  siteGroup,
+  siteW,
+  hemi,
+  amb,
   FLOOR_MATS,
   composer,
   bloom,

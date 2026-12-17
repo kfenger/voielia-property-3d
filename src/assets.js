@@ -74,10 +74,11 @@ export class AssetTextureLoader {
 
 	load( url, onLoad ) {
 
-		if ( ! KTX2 || ! KTX_SET.has( url ) ) return new TextureLoader().load( url, onLoad );
+		if ( ! KTX2 || ! KTX_SET.has( url ) ) { const tl = new TextureLoader().load( url, onLoad ); tl.userData.src = url; return tl; }
 
 		const t = new CompressedTexture( [], 4, 4 );
 		t.flipY = false;
+		t.userData.src = url;
 		KTX2.load( url.replace( /\.(jpe?g|png)$/i, '.ktx2' ), ( c ) => {
 
 			t.image = c.image;

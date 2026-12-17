@@ -10,7 +10,7 @@
 // of an empty gradient, and its brightness/colour is driven from the sun elevation.
 
 import { Mesh, SphereGeometry, MeshBasicNodeMaterial, BackSide, Color, LinearFilter } from 'three/webgpu';
-import { texture, equirectUV, positionWorld, cameraPosition, normalize, smoothstep, float, uniform, vec4 } from 'three/tsl';
+import { texture, equirectUV, positionWorld, cameraPosition, normalize, smoothstep, float, uniform, vec3, vec4, min } from 'three/tsl';
 import { EXRLoader } from 'three/addons/loaders/EXRLoader.js';
 
 export async function makeHdriBand( envScene, url = 'assets/hdri/forest.exr' ) {
@@ -29,8 +29,10 @@ export async function makeHdriBand( envScene, url = 'assets/hdri/forest.exr' ) {
 		const dir = normalize( positionWorld.sub( cameraPosition ) );
 		const mat = new MeshBasicNodeMaterial( { side: BackSide, transparent: true, depthWrite: false, fog: false } );
 		// keep only a band from just below the horizon up to ~14 deg: trees, hills, buildings
-		const alpha = float( 1 ).sub( smoothstep( 0.06, 0.24, dir.y ) ).mul( fade );
-		mat.colorNode = vec4( texture( hdr, equirectUV( dir ) ).rgb.mul( tint ).mul( gain ), alpha );
+		// v3: above the horizon only (the calibrated ground disc fills below), and sky gaps between the
+		// trees clipped at 1.5 so no HDRI hot spot is smeared into a second, shadowless light source
+		const alpha = float( 1 ).sub( smoothstep( 0.06, 0.24, dir.y ) ).mul( smoothstep( - 0.03, 0.0, dir.y ) ).mul( fade );
+		mat.colorNode = vec4( min( texture( hdr, equirectUV( dir ) ).rgb, vec3( 1.5 ) ).mul( tint ).mul( gain ), alpha );
 		mesh = new Mesh( new SphereGeometry( 200, 64, 32 ), mat );
 		mesh.renderOrder = 2;
 		envScene.add( mesh );
@@ -48,6 +50,7 @@ export async function makeHdriBand( envScene, url = 'assets/hdri/forest.exr' ) {
 		mesh,
 		tint,
 		gain,
+		bandMean: 0.1186, // alpha-weighted mean luminance of the clipped band at gain 1 (measured offline)
 		update( sunPos ) {
 
 			if ( ! mesh ) return;
@@ -55,8 +58,7 @@ export async function makeHdriBand( envScene, url = 'assets/hdri/forest.exr' ) {
 			const day = s( - 6, 10, el );
 			const golden = ( 1 - s( 2, 18, el ) ) * day;
 			tint.value.copy( white ).lerp( warm, golden );
-			gain.value = 0.85;
-			fade.value = day;
+			fade.value = day; // gain is set by the v3 sky calibration (look.js / skyCalib)
 
 		}
 	};
