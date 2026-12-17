@@ -5781,7 +5781,7 @@ var shadowDirty = !1,
   },
   flushShadows = () => {
     let now = performance.now();
-    shadowDirty && now - shadowT > 100 && (sun.shadow.needsUpdate = !0, shadowDirty = !1, shadowT = now)
+    shadowDirty && now - shadowT > (MOBILE ? 250 : 100) && (sun.shadow.needsUpdate = !0, shadowDirty = !1, shadowT = now)
   };
 MAT.glass.envMapIntensity = 2.8;
 MAT.glass.opacity = .2;
@@ -6048,7 +6048,7 @@ function updateLighting(dt) {
   let d = T.target - T.cur;
   Math.abs(d) > 1e-4 && (T.cur += d * Math.min(1, dt * 5), Math.abs(T.target - T.cur) < .002 && (T.cur = T.target), applyTime(T.cur), T.envDirty = !0, markEnv()), tLabel.textContent = `${fmt(T.cur)} \xB7 ${phaseName(T.cur)}`;
   let now2 = performance.now();
-  T.envDirty && now2 - T.envT > 400 && (rebuildSkyEnv(), T.envT = now2, T.envDirty = Math.abs(T.target - T.cur) > 1e-4);
+  T.envDirty && now2 - T.envT > (MOBILE ? 900 : 400) && (rebuildSkyEnv(), T.envT = now2, T.envDirty = Math.abs(T.target - T.cur) > 1e-4);
   let L = mode === "doll" ? dhLevel : currentLevel(),
     focus = mode === "doll" ? orbit.target : camera.position;
   if (L !== lastLevel && (lastLevel = L, env.L = L, markEnv(), poolTimer = 0), poolTimer -= dt, poolTimer <= 0 && (choosePool(focus, L), poolTimer = .6), stepPool(dt, T.nightF), winTimer -= dt, winTimer <= 0) {
